@@ -304,6 +304,66 @@ html, body {
   font-weight: 500;
 }
 
+/* ─── GitHub Sync ─── */
+.sync-card {
+  padding: 14px 16px;
+}
+.sync-title {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 8px;
+}
+.sync-hint {
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.45;
+  margin-bottom: 10px;
+}
+.sync-input {
+  width: 100%;
+  height: 36px;
+  border: 1px solid #E5E5E5;
+  border-radius: 10px;
+  padding: 0 10px;
+  margin-bottom: 8px;
+  font-size: 0.78rem;
+  font-family: inherit;
+  color: var(--ink);
+  background: #fff;
+}
+.sync-input:focus {
+  outline: none;
+  border-color: #e92063;
+}
+.sync-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.sync-btn {
+  height: 34px;
+  border: none;
+  border-radius: 10px;
+  background: rgba(233, 32, 99, 0.12);
+  color: #e92063;
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+.sync-btn.primary {
+  background: #e92063;
+  color: #fff;
+}
+.sync-btn:active { opacity: 0.75; }
+.sync-status {
+  margin-top: 8px;
+  font-size: 0.7rem;
+  color: var(--muted);
+  min-height: 16px;
+}
+
 /* Toast */
 .toast {
   position: fixed;
@@ -396,6 +456,20 @@ html, body {
           <div class="stat-label">洗头频率</div>
         </div>
       </div>
+    </div>
+
+    <!-- GitHub Sync -->
+    <div class="card sync-card">
+      <div class="sync-title">GitHub 同步</div>
+      <div class="sync-hint">Token 只保存在当前设备，不会写进网页源码。保存配置后，新增/修改/删除记录会自动上传到 Gist。</div>
+      <input class="sync-input" id="sync-token" type="password" placeholder="GitHub Token（只需填一次）" autocomplete="off">
+      <input class="sync-input" id="sync-gist" type="text" placeholder="Gist ID">
+      <div class="sync-actions">
+        <button class="sync-btn" id="sync-save">保存</button>
+        <button class="sync-btn primary" id="sync-upload">上传</button>
+        <button class="sync-btn" id="sync-download">下载</button>
+      </div>
+      <div class="sync-status" id="sync-status"></div>
     </div>
 
     </div>
@@ -518,7 +592,10 @@ const STORE = {
     return preloaded;
   },
 
-  _save(data) { localStorage.setItem(this._key, JSON.stringify(data)); },
+  _save(data) {
+    localStorage.setItem(this._key, JSON.stringify(data));
+    scheduleAutoSync();
+  },
 
   getSettings() { return this._load().settings || { periodLength: 5 }; },
   saveSettings(settings) { const d = this._load(); d.settings = { ...d.settings, ...settings }; this._save(d); },
@@ -952,6 +1029,150 @@ function renderStats() {
 }
 
 // ============================================================
+// GitHub Gist Sync
+// ============================================================
+const SYNC = {
+  key: 'pt_sync_config_v1',
+  fileName: 'period-tracker-backup.json',
+  defaultGistId: '173c77b50097bb5135ac79d3c1c12d88',
+  timer: null,
+  syncing: false,
+
+  loadConfig() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(this.key) || '{}');
+      return {
+        token: saved.token || '',
+        gistId: saved.gistId || this.defaultGistId,
+        lastUpload: saved.lastUpload || '',
+        lastDownload: saved.lastDownload || ''
+      };
+    } catch {
+      return { token: '', gistId: this.defaultGistId, lastUpload: '', lastDownload: '' };
+    }
+  },
+
+  saveConfig(config) {
+    const current = this.loadConfig();
+    localStorage.setItem(this.key, JSON.stringify({ ...current, ...config }));
+  },
+
+  setStatus(text) {
+    const el = document.getElementById('sync-status');
+    if (el) el.textContent = text || '';
+  },
+
+  getInputConfig() {
+    return {
+      token: document.getElementById('sync-token')?.value.trim() || '',
+      gistId: document.getElementById('sync-gist')?.value.trim() || this.defaultGistId
+    };
+  },
+
+  async upload(manual = false) {
+    const config = this.loadConfig();
+    if (!config.token || !config.gistId) {
+      if (manual) showToast('请先保存 Token 和 Gist ID');
+      return;
+    }
+
+    this.syncing = true;
+    if (manual) this.setStatus('正在上传备份...');
+    try {
+      const data = STORE._load();
+      const backup = {
+        ...data,
+        syncedAt: new Date().toISOString()
+      };
+      const res = await fetch(`https://api.github.com/gists/${config.gistId}`, {
+        method: 'PATCH',
+        headers: {
+          'Authorization': `Bearer ${config.token}`,
+          'Accept': 'application/vnd.github+json',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          files: {
+            [this.fileName]: {
+              content: JSON.stringify(backup, null, 2)
+            }
+          }
+        })
+      });
+      if (!res.ok) throw new Error(`GitHub 返回 ${res.status}`);
+      const now = new Date().toLocaleString('zh-CN');
+      this.saveConfig({ lastUpload: now });
+      this.setStatus(`最近上传：${now}`);
+      if (manual) showToast('已上传到 GitHub');
+    } catch (err) {
+      this.setStatus(`上传失败：${err.message}`);
+      if (manual) showToast('上传失败，请检查 Token');
+    } finally {
+      this.syncing = false;
+    }
+  },
+
+  async download() {
+    const config = this.loadConfig();
+    if (!config.token || !config.gistId) {
+      showToast('请先保存 Token 和 Gist ID');
+      return;
+    }
+
+    this.syncing = true;
+    this.setStatus('正在从 GitHub 下载...');
+    try {
+      const res = await fetch(`https://api.github.com/gists/${config.gistId}`, {
+        headers: {
+          'Authorization': `Bearer ${config.token}`,
+          'Accept': 'application/vnd.github+json'
+        }
+      });
+      if (!res.ok) throw new Error(`GitHub 返回 ${res.status}`);
+      const gist = await res.json();
+      const file = gist.files?.[this.fileName] || Object.values(gist.files || {})[0];
+      if (!file || !file.content) throw new Error('没有找到备份文件');
+      const data = JSON.parse(file.content);
+      if (!Array.isArray(data.periods) || !Array.isArray(data.washes)) {
+        throw new Error('备份格式不正确');
+      }
+      STORE._save({
+        periods: data.periods,
+        washes: data.washes,
+        settings: data.settings || { periodLength: 5 }
+      });
+      const now = new Date().toLocaleString('zh-CN');
+      this.saveConfig({ lastDownload: now });
+      this.setStatus(`最近下载：${now}`);
+      refresh();
+      showToast('已从 GitHub 恢复数据');
+    } catch (err) {
+      this.setStatus(`下载失败：${err.message}`);
+      showToast('下载失败，请检查 Gist');
+    } finally {
+      this.syncing = false;
+    }
+  }
+};
+
+function scheduleAutoSync() {
+  if (SYNC.syncing) return;
+  const config = SYNC.loadConfig();
+  if (!config.token || !config.gistId) return;
+  clearTimeout(SYNC.timer);
+  SYNC.timer = setTimeout(() => SYNC.upload(false), 1200);
+}
+
+function initSyncUI() {
+  const config = SYNC.loadConfig();
+  const tokenInput = document.getElementById('sync-token');
+  const gistInput = document.getElementById('sync-gist');
+  tokenInput.value = config.token;
+  gistInput.value = config.gistId;
+  SYNC.setStatus(config.lastUpload ? `最近上传：${config.lastUpload}` : '尚未同步');
+}
+
+// ============================================================
 // Full Refresh
 // ============================================================
 function refresh() {
@@ -990,6 +1211,27 @@ function setupListeners() {
   document.getElementById('btn-delete').addEventListener('click', handleDelete);
   document.getElementById('btn-wash').addEventListener('click', handleWash);
 
+  document.getElementById('sync-save').addEventListener('click', () => {
+    const config = SYNC.getInputConfig();
+    if (!config.token || !config.gistId) {
+      showToast('请填写 Token 和 Gist ID');
+      return;
+    }
+    SYNC.saveConfig(config);
+    SYNC.setStatus('同步配置已保存');
+    showToast('同步配置已保存');
+  });
+  document.getElementById('sync-upload').addEventListener('click', () => {
+    const config = SYNC.getInputConfig();
+    if (config.token && config.gistId) SYNC.saveConfig(config);
+    SYNC.upload(true);
+  });
+  document.getElementById('sync-download').addEventListener('click', () => {
+    const config = SYNC.getInputConfig();
+    if (config.token && config.gistId) SYNC.saveConfig(config);
+    SYNC.download();
+  });
+
   let touchX = 0;
   const cal = document.querySelector('.scroll-area');
   cal.addEventListener('touchstart', e => { touchX = e.touches[0].clientX; }, { passive: true });
@@ -1011,6 +1253,7 @@ function init() {
   state.today = new Date();
   state.viewDate = new Date(state.today.getFullYear(), state.today.getMonth(), 1);
   setupListeners();
+  initSyncUI();
   refresh();
 }
 
